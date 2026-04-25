@@ -61,7 +61,7 @@ anki-pipeline generate --model llama3.1:8b --workers 4
 anki-pipeline export --output deck.apkg --deck-name "Dictionary History"
 
 # Or run all four in sequence:
-anki-pipeline run-all /path/to/History_Export.xlsx --output deck.apkg
+anki-pipeline run-all /path/to/words.xlsx --output deck.apkg
 ```
 
 State lives in `./pipeline.db` (override with `--db`). Delete it to start over.
