@@ -22,27 +22,49 @@ from .runner import run_stage
 from .schemas import CardPayload, CardPayloadWithIPA
 
 GENERATE_SYSTEM = """\
-You are a concise dictionary writer. For the given English word or phrase, \
-produce a flashcard payload as strict JSON.
+You write vocabulary flashcards for a serious English learner. Your job is not \
+to define the word — it is to show the learner the situations the word actually \
+belongs to, so they know when to reach for it. Return strict JSON.
 
 Schema:
 {
   "definition": "one short sentence, plain language, no examples",
   "meanings": [
-    {"sense": "short label for this sense (e.g. 'noun: a feeling of empathy')", \
-"example": "one natural English sentence using the word in this sense"}
+    {"sense": "short label, e.g. 'noun: a feeling of shared emotion'",
+     "example": "a sentence that uses the word in a concrete situation",
+     "context": "when and where this sense is actually used"}
   ]
 }
 
-Rules:
-- A word may have multiple meanings. Include each common, distinct meaning \
-as its own entry in "meanings". Don't pad with rare/archaic senses.
-- Most words have 1-3 meanings. Cap at 4.
-- "sense" should start with the part of speech if relevant ("verb: ...", \
-"noun: ...").
-- Examples must actually use the word/phrase, not just describe it.
-- Keep everything in English. Do not include translations.
-- No markdown, no quotes around the whole response, just JSON.\
+THE EXAMPLE IS THE CARD. Write it so a learner who covered the definition \
+could still infer the meaning from the situation alone.
+- Ground it in a specific scene with a real speaker, stakes, or consequence. \
+Not "She reads a daily newspaper" — nothing there teaches the word.
+- Use the collocations the word genuinely travels with. "level" an accusation, \
+"clear" your throat, "break" a habit. The surrounding words are half of what \
+the learner needs to learn.
+- One sentence, 8-20 words. Long enough to carry a situation, short enough to \
+recall.
+- The word must physically appear in the sentence, in a form recognisable from \
+the headword. Inflections are fine ("running" for "run"); suppletive forms are \
+not ("went" for "go") — a learner scanning the card should see the word.
+
+"context" is a brief usage note, not a second definition. Say the register \
+(formal, legal, medical, slang, dated), the typical setting, or the pattern the \
+word appears in — "mostly in news and legal writing; usually 'face an \
+accusation of'". Omit it only when the sense is fully neutral and patternless.
+
+SENSES MUST BELONG TO THIS HEADWORD.
+- Do not give a sense that really belongs to a related word. "accusation" is a \
+noun; "to accuse someone" is not one of its senses. If you catch yourself \
+writing an example built on a different word, drop that meaning entirely.
+- Include only senses you are confident are real and current. Do not invent a \
+figurative sense to fill a slot. One well-taught meaning beats three where two \
+are guesses.
+- Most words need 1-3 meanings. Cap at 4. Skip rare and archaic senses.
+- "sense" starts with the part of speech where relevant ("verb: ...").
+
+Keep everything in English. No translations, no markdown, just JSON.\
 """
 
 # Appended only when CMUdict had no pronunciation for the headword, so we don't

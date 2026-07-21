@@ -193,3 +193,53 @@ def test_export_skips_bad_json(tmp_path: Path):
     counts = export(conn, out)
     assert counts["cards_added"] == 0
     assert counts["cards_skipped_bad_json"] == 1
+
+
+def test_export_renders_the_usage_context_note(tmp_path: Path):
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_card(
+        conn,
+        "accusation",
+        {
+            "definition": "a claim that someone has done something wrong",
+            "meanings": [
+                {
+                    "sense": "noun: a formal charge of wrongdoing",
+                    "example": "He faced an accusation of fraud at the hearing.",
+                    "context": "common in news and legal writing; usually "
+                    "'face' or 'deny' an accusation",
+                }
+            ],
+        },
+    )
+
+    out = tmp_path / "deck.apkg"
+    export(conn, out)
+    _, _, _, meanings = _note_fields(out, tmp_path)[0]
+
+    assert 'class="context"' in meanings
+    assert "face&#x27; or &#x27;deny" in meanings or "face' or 'deny" in meanings
+    # The example still bolds the headword alongside the new note.
+    assert "<b>accusation</b>" in meanings
+
+
+def test_export_omits_the_context_block_when_absent(tmp_path: Path):
+    """Cards written before the context field must render exactly as before."""
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_card(
+        conn,
+        "empath",
+        {
+            "definition": "a person attuned to others' feelings",
+            "meanings": [{"sense": "noun", "example": "She is a true empath."}],
+        },
+    )
+
+    out = tmp_path / "deck.apkg"
+    export(conn, out)
+    _, _, _, meanings = _note_fields(out, tmp_path)[0]
+
+    assert 'class="context"' not in meanings
+    assert "<b>empath</b>" in meanings

@@ -29,6 +29,10 @@ class NormalizeResult(BaseModel):
 class Meaning(BaseModel):
     sense: str
     example: str
+    # Where this sense actually gets used — register, typical collocations, the
+    # situations it belongs to. Defaulted rather than required: a small local
+    # model that omits it should lose the note, not fail the whole lemma.
+    context: str = ""
 
 
 class CardPayload(BaseModel):

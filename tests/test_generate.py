@@ -236,3 +236,84 @@ def test_generate_falls_back_to_llm_ipa_when_cmudict_misses(tmp_path: Path):
     # The ipa field is stored on the lemma, not duplicated into the card.
     payload = json.loads(conn.execute("SELECT content_json FROM cards").fetchone()[0])
     assert "ipa" not in payload
+
+
+def test_generate_stores_the_usage_context(tmp_path: Path):
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_lemmas(conn, ["accusation"])
+
+    fake = FakeOllamaClient(
+        responses=[
+            {
+                "definition": "a claim that someone has done something wrong",
+                "meanings": [
+                    {
+                        "sense": "noun: a formal charge",
+                        "example": "He faced an accusation of fraud at the hearing.",
+                        "context": "news and legal writing; 'face an accusation of'",
+                    }
+                ],
+            }
+        ]
+    )
+    assert generate(conn, fake)["generated"] == 1
+
+    payload = json.loads(conn.execute("SELECT content_json FROM cards").fetchone()[0])
+    assert payload["meanings"][0]["context"].startswith("news and legal")
+
+
+def test_generate_tolerates_a_missing_context(tmp_path: Path):
+    """A model that omits the note should lose it, not fail the whole lemma."""
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_lemmas(conn, ["empath"])
+
+    fake = FakeOllamaClient(
+        responses=[
+            {
+                "definition": "a person attuned to others' feelings",
+                "meanings": [{"sense": "noun", "example": "She is a true empath."}],
+            }
+        ]
+    )
+    assert generate(conn, fake)["generated"] == 1
+
+    payload = json.loads(conn.execute("SELECT content_json FROM cards").fetchone()[0])
+    assert payload["meanings"][0]["context"] == ""
+
+
+def test_generate_drops_a_sense_built_on_a_different_word(tmp_path: Path):
+    """The guard must reject an example that only looks like the headword.
+
+    This is the 'accusation' -> 'She was accused...' failure: a verb sense on a
+    noun headword, previously accepted because the words share a prefix.
+    """
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_lemmas(conn, ["accusation"])
+
+    fake = FakeOllamaClient(
+        responses=[
+            {
+                "definition": "a claim that someone has done something wrong",
+                "meanings": [
+                    {
+                        "sense": "noun: a formal charge",
+                        "example": "He denied the accusation of theft.",
+                    },
+                    {
+                        "sense": "verb: to charge with wrongdoing",
+                        "example": "She was accused of embezzlement in court.",
+                    },
+                ],
+            }
+        ]
+    )
+    counts = generate(conn, fake)
+    assert counts["generated"] == 1
+    assert counts["meanings_dropped_no_headword"] == 1
+
+    payload = json.loads(conn.execute("SELECT content_json FROM cards").fetchone()[0])
+    assert len(payload["meanings"]) == 1
+    assert payload["meanings"][0]["sense"].startswith("noun")

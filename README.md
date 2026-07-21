@@ -16,6 +16,7 @@ Runs fully locally against [Ollama](https://ollama.com) by default. Claude is av
 - [Providers and models](#providers-and-models)
 - [The cards](#the-cards)
 - [Cleaning rules](#cleaning-rules)
+- [Matching the headword](#matching-the-headword)
 - [Phonetics](#phonetics)
 - [Database schema](#database-schema)
 - [Re-running, resumability, and failure handling](#re-running-resumability-and-failure-handling)
@@ -190,7 +191,11 @@ Before each call, CMUdict is consulted for the pronunciation. On a hit, **no tok
 }
 ```
 
+The prompt optimises for **teaching context, not defining**. Each meaning carries an example grounded in a concrete situation and built from the collocations the word genuinely travels with (*break* a habit, *clear* your throat, *face* an accusation), plus a short `context` note giving register and typical setting. The aim is an example a learner could infer the meaning from with the definition covered up.
+
 The response is validated against a Pydantic schema, then each meaning is checked to confirm its example sentence **actually uses the headword**. Meanings that only describe the word are dropped; if none survive, the lemma fails and is retried on a later run.
+
+That check is form-aware, not prefix-based — see [Matching the headword](#matching-the-headword).
 
 ### 4. `export`
 
@@ -337,7 +342,7 @@ Each note has four fields: **Word**, **Phonetic**, **Definition**, **Meanings**.
            /ˌsɛrənˈdɪpɪti/
 ```
 
-**Back** — adds the definition and a numbered list of senses. Each sense gets a part-of-speech chip and an example sentence with the headword bolded:
+**Back** — adds the definition and a numbered list of senses. Each sense gets a part-of-speech chip, an example sentence with the headword bolded, and a usage note beneath it:
 
 ```
               serendipity
@@ -347,14 +352,20 @@ the occurrence of events by chance in
 a happy or beneficial way
 
  1  NOUN  a fortunate accident
-    Finding that cafe was pure
-    serendipity.
+    Finding that cafe on a wrong turn
+    was pure serendipity.
+    │ warm, slightly literary; often
+    │ "pure/sheer serendipity"
 
  2  NOUN  the faculty of making such
           discoveries
     Her serendipity in the archive
-    turned up a lost letter.
+    turned up a lost Woolf letter.
+    │ less common; mostly in writing
+    │ about research and discovery
 ```
+
+The usage note is the `context` field, and it's what makes the card teach *when* to use the word rather than only what it means. It renders quieter than the example and is omitted entirely when empty — so cards generated before the field existed, or by a model that skipped it, look exactly as they did.
 
 The stylesheet uses CSS custom properties with both a `.nightMode` block (Anki desktop, AnkiMobile) and a `prefers-color-scheme` query (AnkiDroid, web reviewers), plus a step-down for phone-width screens. The headword is centred; definitions and examples stay left-aligned, since centred prose is hard to track once it wraps.
 
@@ -387,6 +398,25 @@ Two further filters run later:
 - **`generate`** drops meanings whose example sentence doesn't use the headword, and fails the lemma outright if none do.
 
 If `status` shows a skip reason firing more than you expect, the thresholds live in `src/anki_pipeline/clean.py`.
+
+---
+
+## Matching the headword
+
+Two stages need to find the headword inside an example sentence: `generate` drops meanings whose example doesn't use it, and `export` bolds it where it does. Both go through `matching.py`.
+
+The match is **inflection-tolerant but form-aware**. Each side is reduced to a light stem — one inflectional suffix stripped (`-ing`, `-es`, `-ed`, `-s`, `-d`), then the two spelling repairs English makes when suffixing:
+
+| Repair | Example |
+|---|---|
+| undouble a final consonant | `running` → `runn` → `run` |
+| final `i` back to `y` | `studied` → `studi` → `study` |
+
+Only *inflectional* suffixes are stripped. `-er`, `-ly`, and `-est` are deliberately excluded: they strip asymmetrically and cause more misses than they fix. `-er` would reduce the headword `tamper` to `tamp` while the example's `tampered` stops at `tamper`, turning a correct example into a rejection.
+
+> **Why not prefix matching.** An earlier version compared four-character prefixes anywhere in the string, which accepted any word that merely started the same way. `throat` matched *throttle*; `accusation` matched *accused*. Both shipped real cards whose example was about a different word — and the `accusation` one carried a **verb sense on a noun headword**, because a hallucinated meaning is exactly what produces an example built on a related word. The guard was the only thing positioned to catch that, and prefix matching was blind to it.
+
+The trade-off is suppletive forms: *went* for **go**, *better* for **good**. These now read as a miss, and the generate prompt asks for a recognisable form to compensate. A false miss costs one dropped meaning; a false hit ships a card that teaches the wrong word.
 
 ---
 
@@ -441,7 +471,7 @@ One row per canonical headword. Many `raw_terms` can collapse into one lemma —
 | Column | Notes |
 |---|---|
 | `lemma_id` | `UNIQUE` — one card per lemma |
-| `content_json` | `{"definition": str, "meanings": [{"sense", "example"}]}` |
+| `content_json` | `{"definition": str, "meanings": [{"sense", "example", "context"}]}` |
 | `model` | which model generated it |
 
 ### `runs`
@@ -514,7 +544,7 @@ src/anki_pipeline/
 ├── ollama_client.py  Ollama HTTP client, lenient JSON parsing
 ├── schemas.py        Pydantic models shared by both providers
 ├── phonetics.py      ARPAbet→IPA via CMUdict
-├── matching.py       finding the headword inside an example sentence
+├── matching.py       stem-based headword matching inside an example
 └── runner.py         shared thread-pool harness for the LLM stages
 ```
 
@@ -532,11 +562,12 @@ pip install -e ".[dev]"
 pytest
 ```
 
-92 tests, no network or LLM required — `tests/conftest.py` provides a `FakeOllamaClient` driven either by a scripted list of responses or by a callable.
+116 tests, no network or LLM required — `tests/conftest.py` provides a `FakeOllamaClient` driven either by a scripted list of responses or by a callable.
 
 | File | Covers |
 |---|---|
 | `test_clean.py` | every cleaning rule, plus the keep-cases that must survive |
+| `test_matching.py` | inflection tolerance, and the near-miss words that must be rejected |
 | `test_phonetics.py` | ARPAbet→IPA, stress placement, vowel reduction, unknown words |
 | `test_runner.py` | concurrency, per-item failure isolation, exception propagation |
 | `test_db.py` | fresh schema and in-place migration of an old database |
@@ -570,7 +601,10 @@ SELECT canonical, last_error FROM lemmas WHERE attempts > 0;
 ```
 
 **High `meanings_dropped_no_headword`**
-The model is writing examples that describe the word instead of using it. That's a model-quality signal — a stronger model largely fixes it.
+The model is writing examples that describe the word instead of using it, or that use a *related* word — an example about "accused" on the headword "accusation". Both are model-quality signals, and a stronger model largely fixes them. Note this counter went up when matching became form-aware: it's now catching drops it previously waved through, which is the counter doing its job.
+
+**A sense on the card looks invented**
+The example-usage guard only checks that the headword appears — it cannot tell a real sense from a plausible-sounding one. A 14B local model will still occasionally produce a confident fake (a figurative sense of "throat", say, with an idiom that doesn't exist). If your cards need to be trustworthy rather than merely plentiful, this is the strongest argument for `--provider anthropic` on `generate`.
 
 **Cards look wrong after import**
 Most likely two note types coexisting. Delete the old `Dictionary History (Simple)` deck and note type in Anki, then re-import.

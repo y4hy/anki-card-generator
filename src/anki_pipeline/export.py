@@ -139,6 +139,17 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
 .example { color: var(--muted); font-style: italic; margin: 6px 0 0 0; }
 .example b { color: var(--text); font-style: italic; font-weight: 700; }
 
+/* The usage note sits under the example, quieter than it — the example is what
+   gets recalled, the note is what disambiguates it. Upright, to read as
+   commentary rather than as a second example. */
+.context {
+  font-size: 14px;
+  color: var(--muted);
+  margin: 6px 0 0 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+}
+
 @media (max-width: 500px) {
   .card { font-size: 16px; padding: 14px 12px; }
   .word { font-size: 26px; }
@@ -223,10 +234,15 @@ def _render_meanings(meanings: list[dict], word: str = "") -> str:
     for m in meanings:
         pos, sense = _split_pos(m.get("sense", ""))
         chip = f'<span class="pos">{html.escape(pos)}</span>' if pos else ""
+        # Cards predating the context field, and models that skipped it, render
+        # exactly as before rather than leaving an empty rule floating there.
+        context = (m.get("context") or "").strip()
+        note = f'<p class="context">{html.escape(context)}</p>' if context else ""
         items.append(
             '<li class="meaning">'
             f'{chip}<span class="sense">{html.escape(sense)}</span>'
             f'<p class="example">{_render_example(m.get("example", ""), stems)}</p>'
+            f"{note}"
             "</li>"
         )
     if not items:
