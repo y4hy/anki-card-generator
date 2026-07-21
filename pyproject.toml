@@ -15,10 +15,22 @@ dependencies = [
     "genanki>=0.13",
     "rapidfuzz>=3.6",
     "tqdm>=4.66",
+    "cmudict>=1.0",
+    "pydantic>=2.0",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+anthropic = ["anthropic>=0.40"]
 
 [project.scripts]
 anki-pipeline = "anki_pipeline.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# tests/ is not a package; pin it on sys.path so `from conftest import ...`
+# resolves regardless of pytest's import mode or rootdir detection.
+pythonpath = ["tests"]

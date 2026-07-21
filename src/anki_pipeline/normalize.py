@@ -16,16 +16,15 @@ match catches).
 
 from __future__ import annotations
 
-import json
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Iterable
 
 from rapidfuzz import fuzz, process
-from tqdm import tqdm
 
 from .db import run_record
-from .ollama_client import OllamaClient, OllamaError
+from .llm import LLMClient, LLMError, validate
+from .runner import run_stage
+from .schemas import NormalizeResult
 
 BATCH_SIZE = 20  # terms per LLM call
 
@@ -58,124 +57,168 @@ The "results" array MUST be the same length and same order as the input.\
 
 def normalize(
     conn: sqlite3.Connection,
-    client: OllamaClient,
+    client: LLMClient,
     batch_size: int = BATCH_SIZE,
     fuzzy_merge_threshold: int = 92,
     workers: int = 1,
+    max_attempts: int = 3,
 ) -> dict[str, int]:
     """Process all raw_terms with no lemma assigned."""
     rows = conn.execute(
-        "SELECT id, raw_text FROM raw_terms WHERE lemma_id IS NULL AND skipped = 0"
+        "SELECT id, raw_text FROM raw_terms "
+        "WHERE lemma_id IS NULL AND skipped = 0 AND attempts < ?",
+        (max_attempts,),
     ).fetchall()
 
     with run_record(conn, "normalize", model=client.model) as counts:
-        processed = 0
-        skipped = 0
-        new_lemmas = 0
-        merged_to_existing = 0
-        llm_failures = 0
+        state = _State(
+            conn=conn,
+            fuzzy_merge_threshold=fuzzy_merge_threshold,
+            # Pre-load existing canonicals for fuzzy merge against past runs.
+            existing={
+                row["canonical"]: row["id"]
+                for row in conn.execute("SELECT id, canonical FROM lemmas").fetchall()
+            },
+        )
 
-        # Pre-load existing canonicals for fuzzy merge against past runs
-        existing = {
-            row["canonical"]: row["id"]
-            for row in conn.execute("SELECT id, canonical FROM lemmas").fetchall()
-        }
+        batches = list(_chunks(list(rows), batch_size))
+        result = run_stage(
+            batches,
+            lambda batch: _normalize_batch(client, [r["raw_text"] for r in batch]),
+            state.apply_batch,
+            workers=workers,
+            desc="normalize",
+            catch=(LLMError,),
+        )
 
-        batches = list(_chunks(rows, batch_size))
+        # A failed batch used to discard all 20 terms. Retry each one alone so
+        # a single unparseable entry can't take its nineteen neighbours down.
+        singles = [[row] for batch, _ in result.failures for row in batch]
+        recovered = 0
+        failed_after_retry = 0
+        if singles:
+            retry = run_stage(
+                singles,
+                lambda batch: _normalize_batch(client, [r["raw_text"] for r in batch]),
+                state.apply_batch,
+                workers=workers,
+                desc="normalize (retry)",
+                catch=(LLMError,),
+            )
+            recovered = retry.ok
+            failed_after_retry = retry.failed
+            for batch, exc in retry.failures:
+                state.record_failure(batch, exc)
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(_normalize_batch, client, [r["raw_text"] for r in batch]): batch
-                for batch in batches
-            }
-            for future in tqdm(as_completed(futures), total=len(futures), desc="normalize"):
-                batch = futures[future]
-                try:
-                    results = future.result()
-                except OllamaError as exc:
-                    llm_failures += 1
-                    tqdm.write(f"[warn] batch failed, skipping: {exc}")
-                    continue
+        conn.commit()
 
-                if len(results) != len(batch):
-                    llm_failures += 1
-                    tqdm.write(
-                        f"[warn] batch length mismatch ({len(results)} vs {len(batch)}), skipping"
-                    )
-                    continue
-
-                for raw_row, result in zip(batch, results):
-                    raw_id = raw_row["id"]
-                    if result.get("skip"):
-                        conn.execute(
-                            "UPDATE raw_terms SET skipped = 1, skip_reason = 'llm_junk' "
-                            "WHERE id = ?",
-                            (raw_id,),
-                        )
-                        skipped += 1
-                        continue
-
-                    canonical = (result.get("canonical") or "").strip().lower()
-                    if not canonical:
-                        conn.execute(
-                            "UPDATE raw_terms SET skipped = 1, skip_reason = 'empty_canonical' "
-                            "WHERE id = ?",
-                            (raw_id,),
-                        )
-                        skipped += 1
-                        continue
-
-                    language = (result.get("language") or "").strip().lower() or None
-
-                    # Fuzzy match against existing canonicals to catch near-duplicates
-                    # the LLM didn't collapse on its own.
-                    lemma_id = existing.get(canonical)
-                    if lemma_id is None and existing:
-                        match = process.extractOne(
-                            canonical,
-                            existing.keys(),
-                            scorer=fuzz.WRatio,
-                            score_cutoff=fuzzy_merge_threshold,
-                        )
-                        if match is not None:
-                            lemma_id = existing[match[0]]
-                            merged_to_existing += 1
-
-                    if lemma_id is None:
-                        cur = conn.execute(
-                            "INSERT INTO lemmas (canonical, source_language) "
-                            "VALUES (?, ?)",
-                            (canonical, language),
-                        )
-                        lemma_id = cur.lastrowid
-                        existing[canonical] = lemma_id
-                        new_lemmas += 1
-
-                    conn.execute(
-                        "UPDATE raw_terms SET lemma_id = ? WHERE id = ?",
-                        (lemma_id, raw_id),
-                    )
-                    processed += 1
-
-                conn.commit()  # commit per-batch so partial progress survives crashes
-
-        counts["processed"] = processed
-        counts["skipped"] = skipped
-        counts["new_lemmas"] = new_lemmas
-        counts["merged_to_existing"] = merged_to_existing
-        counts["llm_batch_failures"] = llm_failures
+        counts["processed"] = state.processed
+        counts["skipped"] = state.skipped
+        counts["new_lemmas"] = state.new_lemmas
+        counts["merged_to_existing"] = state.merged_to_existing
+        counts["batch_failures"] = result.failed
+        counts["retried_individually"] = len(singles)
+        counts["retry_recovered"] = recovered
+        counts["failed_after_retry"] = failed_after_retry
         return counts
 
 
-def _normalize_batch(client: OllamaClient, raws: list[str]) -> list[dict]:
+class _State:
+    """Main-thread DB writer for the normalize stage.
+
+    Holds the running counters and the canonical->lemma_id cache so the fuzzy
+    merge sees lemmas created earlier in the same run.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        fuzzy_merge_threshold: int,
+        existing: dict[str, int],
+    ) -> None:
+        self.conn = conn
+        self.fuzzy_merge_threshold = fuzzy_merge_threshold
+        self.existing = existing
+        self.processed = 0
+        self.skipped = 0
+        self.new_lemmas = 0
+        self.merged_to_existing = 0
+
+    def apply_batch(self, batch: list, results: list[dict]) -> None:
+        for raw_row, result in zip(batch, results):
+            self._apply_one(raw_row, result)
+        # Commit per batch so partial progress survives a crash.
+        self.conn.commit()
+
+    def _apply_one(self, raw_row, result: dict) -> None:
+        raw_id = raw_row["id"]
+        if result.get("skip"):
+            self._skip(raw_id, "llm_junk")
+            return
+
+        canonical = (result.get("canonical") or "").strip().lower()
+        if not canonical:
+            self._skip(raw_id, "empty_canonical")
+            return
+
+        language = (result.get("language") or "").strip().lower() or None
+
+        # Fuzzy match against existing canonicals to catch near-duplicates the
+        # LLM didn't collapse on its own.
+        lemma_id = self.existing.get(canonical)
+        if lemma_id is None and self.existing:
+            match = process.extractOne(
+                canonical,
+                self.existing.keys(),
+                scorer=fuzz.WRatio,
+                score_cutoff=self.fuzzy_merge_threshold,
+            )
+            if match is not None:
+                lemma_id = self.existing[match[0]]
+                self.merged_to_existing += 1
+
+        if lemma_id is None:
+            cur = self.conn.execute(
+                "INSERT INTO lemmas (canonical, source_language) VALUES (?, ?)",
+                (canonical, language),
+            )
+            lemma_id = cur.lastrowid
+            self.existing[canonical] = lemma_id
+            self.new_lemmas += 1
+
+        self.conn.execute(
+            "UPDATE raw_terms SET lemma_id = ? WHERE id = ?", (lemma_id, raw_id)
+        )
+        self.processed += 1
+
+    def _skip(self, raw_id: int, reason: str) -> None:
+        self.conn.execute(
+            "UPDATE raw_terms SET skipped = 1, skip_reason = ? WHERE id = ?",
+            (reason, raw_id),
+        )
+        self.skipped += 1
+
+    def record_failure(self, batch: list, exc: BaseException) -> None:
+        """Bump attempts so a permanently bad term stops being retried."""
+        for row in batch:
+            self.conn.execute(
+                "UPDATE raw_terms SET attempts = attempts + 1, last_error = ? "
+                "WHERE id = ?",
+                (str(exc)[:500], row["id"]),
+            )
+
+
+def _normalize_batch(client: LLMClient, raws: list[str]) -> list[dict]:
     prompt = (
         "Entries to normalize (one per line, in order):\n"
         + "\n".join(f"{i+1}. {r}" for i, r in enumerate(raws))
     )
-    out = client.generate_json(prompt, system=NORMALIZE_SYSTEM)
-    results = out.get("results", [])
-    if not isinstance(results, list):
-        raise OllamaError(f"Expected 'results' array, got: {type(results).__name__}")
+    out = client.generate_json(prompt, system=NORMALIZE_SYSTEM, schema=NormalizeResult)
+    results = [entry.model_dump() for entry in validate(out, NormalizeResult).results]
+    # Checked here, on the worker thread, so a mismatch is caught by run_stage
+    # and routed into the per-item retry rather than aborting the stage.
+    if len(results) != len(raws):
+        raise LLMError(f"batch length mismatch ({len(results)} vs {len(raws)})")
     return results
 
 

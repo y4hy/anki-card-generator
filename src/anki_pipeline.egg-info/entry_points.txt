@@ -1,2 +1,0 @@
-[console_scripts]
-anki-pipeline = anki_pipeline.cli:main

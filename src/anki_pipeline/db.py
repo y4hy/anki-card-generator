@@ -71,9 +71,40 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
     return conn
 
 
+# Columns added after the initial schema shipped. `SCHEMA` uses
+# CREATE TABLE IF NOT EXISTS, so it never alters an existing table — these are
+# applied separately against DBs created by an earlier version.
+MIGRATIONS: dict[str, dict[str, str]] = {
+    "lemmas": {
+        "phonetic": "TEXT",
+        # 'cmudict' | 'llm' | NULL — lets us tell a free lookup from a paid one.
+        "phonetic_source": "TEXT",
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
+        "last_error": "TEXT",
+    },
+    "raw_terms": {
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
+        "last_error": "TEXT",
+    },
+}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add any columns missing from an existing DB. Safe to run every startup."""
+    for table, columns in MIGRATIONS.items():
+        existing = {
+            row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for name, decl in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    conn.commit()
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     conn.commit()
+    _migrate(conn)
 
 
 @contextmanager

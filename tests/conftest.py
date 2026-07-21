@@ -23,8 +23,10 @@ class FakeOllamaClient:
     def health_check(self) -> None:
         return None
 
-    def generate_json(self, prompt: str, system: str | None = None) -> dict:
-        self.calls.append({"prompt": prompt, "system": system})
+    def generate_json(
+        self, prompt: str, system: str | None = None, schema: Any = None
+    ) -> dict:
+        self.calls.append({"prompt": prompt, "system": system, "schema": schema})
         if self.responder is not None:
             return self.responder(prompt, system)
         if not self.responses:

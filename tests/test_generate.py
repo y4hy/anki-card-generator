@@ -87,7 +87,10 @@ def test_generate_skips_invalid_payload(tmp_path: Path):
     fake = FakeOllamaClient(
         responses=[
             {"definition": "missing meanings"},  # invalid
-            {"definition": "ok", "meanings": [{"sense": "s", "example": "e"}]},
+            {
+                "definition": "ok",
+                "meanings": [{"sense": "s", "example": "This is a beta release."}],
+            },
         ]
     )
     counts = generate(conn, fake)
@@ -103,9 +106,133 @@ def test_generate_continues_after_ollama_error(tmp_path: Path):
     fake = FakeOllamaClient(
         responses=[
             OllamaError("network down"),
-            {"definition": "ok", "meanings": [{"sense": "s", "example": "e"}]},
+            {
+                "definition": "ok",
+                "meanings": [{"sense": "s", "example": "This is a beta release."}],
+            },
         ]
     )
     counts = generate(conn, fake)
     assert counts["generated"] == 1
     assert counts["failed"] == 1
+
+
+def test_generate_drops_meanings_whose_example_omits_the_headword(tmp_path: Path):
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_lemmas(conn, ["empath"])
+
+    fake = FakeOllamaClient(
+        responses=[
+            {
+                "definition": "a person attuned to others' feelings",
+                "meanings": [
+                    {"sense": "noun", "example": "She is a true empath."},
+                    # Describes the word instead of using it — must be dropped.
+                    {"sense": "noun", "example": "It refers to such a person."},
+                ],
+            }
+        ]
+    )
+    counts = generate(conn, fake)
+    assert counts["generated"] == 1
+    assert counts["meanings_dropped_no_headword"] == 1
+
+    payload = json.loads(conn.execute("SELECT content_json FROM cards").fetchone()[0])
+    assert len(payload["meanings"]) == 1
+    assert "empath" in payload["meanings"][0]["example"]
+    # The bookkeeping key must not leak into the stored card.
+    assert "_dropped" not in payload
+
+
+def test_generate_fails_when_no_example_uses_the_headword(tmp_path: Path):
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_lemmas(conn, ["empath"])
+
+    fake = FakeOllamaClient(
+        responses=[
+            {
+                "definition": "a person attuned to others' feelings",
+                "meanings": [{"sense": "noun", "example": "It refers to such a person."}],
+            }
+        ]
+    )
+    counts = generate(conn, fake)
+    assert counts["generated"] == 0
+    assert counts["failed"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0] == 0
+
+    # Attempt recorded so it doesn't retry forever.
+    row = conn.execute("SELECT attempts, last_error FROM lemmas").fetchone()
+    assert row["attempts"] == 1
+    assert "actually used the word" in row["last_error"]
+
+
+def test_generate_example_match_tolerates_inflection(tmp_path: Path):
+    """'run' should match 'running' without needing a stemmer."""
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_lemmas(conn, ["run"])
+
+    fake = FakeOllamaClient(
+        responses=[
+            {
+                "definition": "to move quickly on foot",
+                "meanings": [{"sense": "verb", "example": "She was running late."}],
+            }
+        ]
+    )
+    assert generate(conn, fake)["generated"] == 1
+
+
+def test_generate_uses_cmudict_and_skips_asking_for_ipa(tmp_path: Path):
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_lemmas(conn, ["word"])
+
+    fake = FakeOllamaClient(
+        responses=[
+            {
+                "definition": "a unit of language",
+                "meanings": [{"sense": "noun", "example": "Say the word aloud."}],
+            }
+        ]
+    )
+    counts = generate(conn, fake)
+    assert counts["phonetic_from_cmudict"] == 1
+    assert counts["phonetic_from_llm"] == 0
+    # CMUdict covered it, so no tokens were spent asking for IPA.
+    assert "ipa" not in fake.calls[0]["system"].lower()
+
+    row = conn.execute("SELECT phonetic, phonetic_source FROM lemmas").fetchone()
+    assert row["phonetic"] == "ˈwɝd"
+    assert row["phonetic_source"] == "cmudict"
+
+
+def test_generate_falls_back_to_llm_ipa_when_cmudict_misses(tmp_path: Path):
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_lemmas(conn, ["zzzqqq"])
+
+    fake = FakeOllamaClient(
+        responses=[
+            {
+                "definition": "a made-up token",
+                "meanings": [{"sense": "noun", "example": "The zzzqqq is fictional."}],
+                "ipa": "ˈzɪzkwɪk",
+            }
+        ]
+    )
+    counts = generate(conn, fake)
+    assert counts["phonetic_from_cmudict"] == 0
+    assert counts["phonetic_from_llm"] == 1
+    assert "ipa" in fake.calls[0]["system"].lower()
+
+    row = conn.execute("SELECT phonetic, phonetic_source FROM lemmas").fetchone()
+    assert row["phonetic"] == "ˈzɪzkwɪk"
+    assert row["phonetic_source"] == "llm"
+
+    # The ipa field is stored on the lemma, not duplicated into the card.
+    payload = json.loads(conn.execute("SELECT content_json FROM cards").fetchone()[0])
+    assert "ipa" not in payload

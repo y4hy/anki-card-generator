@@ -53,8 +53,6 @@ def test_ingest_is_idempotent(tmp_path: Path):
 
 
 def test_ingest_appends_new_rows_on_larger_export(tmp_path: Path):
-    src1 = _make_xlsx(tmp_path / "a", ["alpha", "beta"])
-    src1.parent.mkdir(exist_ok=True)
     src1 = _make_xlsx(tmp_path, ["alpha", "beta"])
     conn = db.connect(tmp_path / "test.db")
     db.init_schema(conn)

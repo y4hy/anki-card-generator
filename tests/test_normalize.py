@@ -148,30 +148,90 @@ def test_normalize_is_idempotent_on_rerun(tmp_path: Path):
     assert fake2.calls == []
 
 
-def test_normalize_survives_batch_failure(tmp_path: Path):
-    """A single bad LLM batch shouldn't abort the whole run."""
+def _terms_in(prompt: str) -> list[str]:
+    """Pull the term list back out of a normalize prompt (numbered, one per line)."""
+    return [line.split(". ", 1)[1] for line in prompt.splitlines()[1:]]
+
+
+def _echo(terms: list[str]) -> dict:
+    return {
+        "results": [
+            {"raw": t, "canonical": t, "language": "en", "skip": False} for t in terms
+        ]
+    }
+
+
+def test_normalize_retries_failed_batch_per_item(tmp_path: Path):
+    """A failed batch is re-tried one term at a time, not discarded wholesale."""
     conn = db.connect(tmp_path / "t.db")
     db.init_schema(conn)
     _seed_raw_terms(conn, ["a1", "a2", "b1", "b2"])
 
-    fake = FakeOllamaClient(
-        responses=[
-            OllamaError("boom"),  # first batch fails
-            {
-                "results": [
-                    {"raw": "b1", "canonical": "b1", "language": "en", "skip": False},
-                    {"raw": "b2", "canonical": "b2", "language": "en", "skip": False},
-                ]
-            },
-        ]
-    )
+    def responder(prompt: str, system: str | None) -> dict:
+        terms = _terms_in(prompt)
+        # The multi-term batch containing a1 fails; the same terms alone succeed.
+        if len(terms) > 1 and "a1" in terms:
+            raise OllamaError("boom")
+        return _echo(terms)
 
+    fake = FakeOllamaClient(responder=responder)
     counts = normalize(conn, fake, batch_size=2)
-    assert counts["llm_batch_failures"] == 1
-    assert counts["processed"] == 2  # second batch succeeded
 
-    # The failed batch's raw_terms remain unprocessed and can be retried later.
+    assert counts["batch_failures"] == 1
+    assert counts["retried_individually"] == 2
+    assert counts["retry_recovered"] == 2
+    # All four terms land, despite the batch failure.
+    assert counts["processed"] == 4
     pending = conn.execute(
         "SELECT COUNT(*) FROM raw_terms WHERE lemma_id IS NULL AND skipped = 0"
     ).fetchone()[0]
-    assert pending == 2
+    assert pending == 0
+
+
+def test_normalize_records_attempts_for_terms_that_fail_alone(tmp_path: Path):
+    """A term that fails even individually is counted and its attempts bumped."""
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_raw_terms(conn, ["poison", "good"])
+
+    def responder(prompt: str, system: str | None) -> dict:
+        terms = _terms_in(prompt)
+        if "poison" in terms:
+            raise OllamaError("always bad")
+        return _echo(terms)
+
+    fake = FakeOllamaClient(responder=responder)
+    counts = normalize(conn, fake, batch_size=2)
+
+    assert counts["failed_after_retry"] == 1
+    assert counts["processed"] == 1  # "good" still got through
+
+    row = conn.execute(
+        "SELECT attempts, last_error FROM raw_terms WHERE raw_text = 'poison'"
+    ).fetchone()
+    assert row["attempts"] == 1
+    assert "always bad" in row["last_error"]
+
+
+def test_normalize_stops_retrying_after_max_attempts(tmp_path: Path):
+    """Exhausted terms drop out of the work query instead of retrying forever."""
+    conn = db.connect(tmp_path / "t.db")
+    db.init_schema(conn)
+    _seed_raw_terms(conn, ["poison"])
+
+    def responder(prompt: str, system: str | None) -> dict:
+        raise OllamaError("always bad")
+
+    fake = FakeOllamaClient(responder=responder)
+    for _ in range(2):
+        normalize(conn, fake, batch_size=1, max_attempts=2)
+
+    assert (
+        conn.execute("SELECT attempts FROM raw_terms").fetchone()["attempts"] == 2
+    )
+
+    # Third run must not call the LLM at all.
+    fake2 = FakeOllamaClient(responses=[])
+    counts = normalize(conn, fake2, batch_size=1, max_attempts=2)
+    assert fake2.calls == []
+    assert counts["processed"] == 0

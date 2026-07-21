@@ -14,8 +14,12 @@ from typing import Any
 
 import requests
 
-class OllamaError(RuntimeError):
-    pass
+class LLMError(RuntimeError):
+    """Any provider-level failure a stage should treat as 'this item failed'."""
+
+
+class OllamaError(LLMError):
+    """Kept as a distinct type so `except OllamaError` call sites still work."""
 
 
 @dataclass
@@ -32,12 +36,26 @@ class OllamaClient:
     # Low temperature for normalize/generate — we want deterministic-ish output.
     temperature: float = 0.2
     max_retries: int = 3
+    # How long Ollama keeps the model resident in VRAM after a request.
+    # This does NOT affect request statelessness (/api/chat is stateless either
+    # way) — it only controls model residency. The previous value of 0 forced a
+    # full unload/reload per request, which dominated wall-clock time.
+    keep_alive: str = "5m"
 
-    def generate_json(self, prompt: str, system: str | None = None) -> dict[str, Any]:
+    def generate_json(
+        self,
+        prompt: str,
+        system: str | None = None,
+        schema: Any = None,
+    ) -> dict[str, Any]:
         """Call /api/chat with format=json and parse the result.
 
         Retries on network errors and JSON parse failures (the latter happens
         when small models produce slightly malformed output).
+
+        `schema` is accepted for interface parity with AnthropicClient but is
+        not sent to Ollama — small models follow a prompt-described shape more
+        reliably than a JSON-Schema constraint. Callers validate the result.
         """
         messages: list[dict[str, str]] = []
         if system is not None:
@@ -49,9 +67,7 @@ class OllamaClient:
             "messages": messages,
             "format": "json",
             "stream": False,
-            # keep_alive: 0 — don't cache KV state between requests; each call
-            # is fully stateless, which matters when workers run concurrently.
-            "keep_alive": 0,
+            "keep_alive": self.keep_alive,
             "options": {"temperature": self.temperature},
         }
 

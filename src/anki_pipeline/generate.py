@@ -3,9 +3,7 @@
 For every lemma without a card, ask the LLM for:
   - a concise definition (one short sentence)
   - one or more meanings (sense + example sentence per meaning)
-
-Cards are kept simple per the requirements: no phonetic transcription,
-no etymology — just definition, meanings, examples.
+  - an IPA transcription, but only when CMUdict doesn't already have one
 
 We do NOT batch this stage. Per-lemma calls keep prompts small and make
 individual failures cheap to retry. Use --workers to run concurrent calls.
@@ -15,12 +13,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-from tqdm import tqdm
 
 from .db import run_record
-from .ollama_client import OllamaClient, OllamaError
+from .llm import LLMClient, LLMError, validate
+from .matching import example_uses_headword, headword_stems
+from .phonetics import to_ipa
+from .runner import run_stage
+from .schemas import CardPayload, CardPayloadWithIPA
 
 GENERATE_SYSTEM = """\
 You are a concise dictionary writer. For the given English word or phrase, \
@@ -46,64 +45,102 @@ as its own entry in "meanings". Don't pad with rare/archaic senses.
 - No markdown, no quotes around the whole response, just JSON.\
 """
 
+# Appended only when CMUdict had no pronunciation for the headword, so we don't
+# spend tokens on an IPA we can already produce locally for free.
+IPA_RULE = """
+
+Additionally, include an "ipa" field: a broad IPA transcription of the word in \
+General American English. Do not wrap it in slashes or brackets.\
+"""
+
 
 def generate(
     conn: sqlite3.Connection,
-    client: OllamaClient,
+    client: LLMClient,
     limit: int | None = None,
     workers: int = 1,
+    max_attempts: int = 3,
 ) -> dict[str, int]:
     """Generate card content for lemmas that don't have a card yet."""
     sql = """
         SELECT l.id, l.canonical
         FROM lemmas l
         LEFT JOIN cards c ON c.lemma_id = l.id
-        WHERE c.id IS NULL
+        WHERE c.id IS NULL AND l.attempts < ?
         ORDER BY l.id
     """
+    params: list = [max_attempts]
     if limit is not None:
-        sql += f" LIMIT {int(limit)}"
-    rows = conn.execute(sql).fetchall()
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    rows = conn.execute(sql, params).fetchall()
 
     with run_record(conn, "generate", model=client.model) as counts:
-        ok = 0
-        failed = 0
+        stats = {"cmudict": 0, "llm": 0, "none": 0, "dropped": 0}
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(_generate_one, client, row["canonical"]): row
-                for row in rows
-            }
-            for future in tqdm(as_completed(futures), total=len(futures), desc="generate"):
-                row = futures[future]
-                try:
-                    payload = future.result()
-                except OllamaError as exc:
-                    failed += 1
-                    tqdm.write(f"[warn] {row['canonical']!r}: {exc}")
-                    continue
+        def work(row):
+            # Free local lookup first — most headwords never need the LLM here.
+            phonetic = to_ipa(row["canonical"])
+            payload = _generate_one(client, row["canonical"], need_ipa=phonetic is None)
+            return phonetic, payload
 
-                conn.execute(
-                    "INSERT INTO cards (lemma_id, content_json, model) VALUES (?, ?, ?)",
-                    (row["id"], json.dumps(payload, ensure_ascii=False), client.model),
-                )
-                conn.commit()
-                ok += 1
+        def handle(row, result) -> None:
+            phonetic, payload = result
+            source = "cmudict" if phonetic else None
+            if phonetic is None:
+                phonetic = (payload.pop("ipa", "") or "").strip() or None
+                source = "llm" if phonetic else None
+            stats[source or "none"] += 1
+            stats["dropped"] += payload.pop("_dropped", 0)
 
-        counts["generated"] = ok
-        counts["failed"] = failed
+            conn.execute(
+                "UPDATE lemmas SET phonetic = ?, phonetic_source = ? WHERE id = ?",
+                (phonetic, source, row["id"]),
+            )
+            conn.execute(
+                "INSERT INTO cards (lemma_id, content_json, model) VALUES (?, ?, ?)",
+                (row["id"], json.dumps(payload, ensure_ascii=False), client.model),
+            )
+            conn.commit()
+
+        result = run_stage(
+            list(rows), work, handle, workers=workers, desc="generate",
+            catch=(LLMError,),
+        )
+
+        for row, exc in result.failures:
+            conn.execute(
+                "UPDATE lemmas SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+                (str(exc)[:500], row["id"]),
+            )
+        conn.commit()
+
+        counts["generated"] = result.ok
+        counts["failed"] = result.failed
+        counts["phonetic_from_cmudict"] = stats["cmudict"]
+        counts["phonetic_from_llm"] = stats["llm"]
+        counts["phonetic_missing"] = stats["none"]
+        counts["meanings_dropped_no_headword"] = stats["dropped"]
         return counts
 
 
-def _generate_one(client: OllamaClient, word: str) -> dict:
+def _generate_one(client: LLMClient, word: str, need_ipa: bool = False) -> dict:
+    schema = CardPayloadWithIPA if need_ipa else CardPayload
+    system = GENERATE_SYSTEM + (IPA_RULE if need_ipa else "")
     prompt = f'Word or phrase: "{word}"\n\nReturn the JSON card payload.'
-    out = client.generate_json(prompt, system=GENERATE_SYSTEM)
-    # Validate shape; raise if the model gave us something unusable.
-    if "definition" not in out or "meanings" not in out:
-        raise OllamaError(f"Missing required fields: {out!r}")
-    if not isinstance(out["meanings"], list) or not out["meanings"]:
-        raise OllamaError(f"meanings must be a non-empty list: {out!r}")
-    for m in out["meanings"]:
-        if "sense" not in m or "example" not in m:
-            raise OllamaError(f"Bad meaning entry: {m!r}")
-    return out
+
+    out = client.generate_json(prompt, system=system, schema=schema)
+    payload = validate(out, schema).model_dump()
+
+    # The prompt asks for examples that use the word; nothing enforced it. Drop
+    # meanings whose example only *describes* the word.
+    stems = headword_stems(word)
+    kept = [
+        m for m in payload["meanings"] if example_uses_headword(m["example"], stems)
+    ]
+    if not kept:
+        raise LLMError(f"No example sentence for {word!r} actually used the word")
+
+    payload["_dropped"] = len(payload["meanings"]) - len(kept)
+    payload["meanings"] = kept
+    return payload

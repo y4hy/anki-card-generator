@@ -1,3 +1,7 @@
 pipeline*
 *.xlsx
 *.apkg
+*.egg-info/
+__pycache__/
+*.py[cod]
+.venv/
